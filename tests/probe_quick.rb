@@ -54,6 +54,42 @@ rescue Exception => e
   qlog("chdir(host) RAISED #{e.class}: #{e.message}")
 end
 
+# Round 3: the vfork-poison probe. ruby's spawn uses vfork() on linux when
+# unprivileged; the vfork child shares memory with this thread, and the
+# exe-embedded shim's chdir arm (a VFS target) records the thread-local
+# virtual cwd as a PLAIN MEMORY WRITE — so a spawn with chdir: <in-VFS dir>
+# poisons THIS thread's virtual cwd and every later getcwd(NULL,0)-based
+# caller (Dir.getwd / File.absolute_path) raises Errno::ERANGE.
+require "open3"
+
+def spawn_poison(tag)
+  qlog("#{tag}-pre: getwd=#{getwd_status}")
+  begin
+    Open3.popen3("/bin/true", chdir: "/__tfs__") { |_i, _o, _e, t| t.value }
+    qlog("#{tag}: spawn OK")
+  rescue Exception => e
+    qlog("#{tag}: spawn RAISED #{e.class}: #{e.message}")
+  end
+  qlog("#{tag}-post: getwd=#{getwd_status}")
+  begin
+    Dir.chdir("/home/runner/mn-acceptance")
+    qlog("#{tag}-cleared: getwd=#{getwd_status}")
+  rescue Exception => e
+    qlog("#{tag}: clear-chdir RAISED #{e.class}: #{e.message}")
+  end
+end
+
+def getwd_status
+  w = Dir.getwd
+  "OK len=#{w.length} #{w.inspect}"
+rescue Exception => e
+  "RAISED #{e.class}: #{e.message}"
+end
+
+spawn_poison("main")
+Thread.new { spawn_poison("sibling") }.join
+qlog("main-after-sibling: getwd=#{getwd_status}")
+
 Thread.new do
   Dir.mktmpdir do |_d|
     tgetwd("thread+mktmpdir")

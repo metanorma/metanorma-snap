@@ -132,4 +132,37 @@ end
 
 File.singleton_class.prepend(ProbeAbsPath)
 
+# Round 3: observe the vfork-poison directly. ruby spawns via vfork() on
+# linux; the vfork child shares memory, so when a spawn carries
+# chdir: <in-VFS dir> (sass-embedded's Connection does:
+# Open3.popen3(..., chdir: __dir__) with __dir__ inside /__tfs__), the
+# exe-embedded shim's chdir arm records the thread-local virtual cwd as a
+# plain memory write that lands in THIS thread and survives the child's
+# exec. Logging getwd before/after each spawn shows the poison the moment
+# it happens, even when it never escalates to an ERANGE failure.
+begin
+  require "open3"
+
+  module ProbePopen3
+    def probe_getwd_status
+      w = Dir.getwd
+      "OK len=#{w.length}"
+    rescue Exception => e
+      "RAISED #{e.class}"
+    end
+
+    def popen3(*args, &block)
+      opts = args.last.is_a?(Hash) ? args.last : {}
+      probe_log("popen3 PRE  chdir=#{opts[:chdir].inspect} #{probe_tid} getwd=#{probe_getwd_status}")
+      r = super
+      probe_log("popen3 POST chdir=#{opts[:chdir].inspect} #{probe_tid} getwd=#{probe_getwd_status}")
+      r
+    end
+  end
+
+  Open3.singleton_class.prepend(ProbePopen3)
+rescue Exception => e
+  probe_log("popen3 wrapper install RAISED #{e.class}: #{e.message}")
+end
+
 probe_log("probe_boot loaded #{probe_tid} RUBY_DESCRIPTION=#{RUBY_DESCRIPTION}")

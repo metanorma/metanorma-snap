@@ -90,11 +90,11 @@ module ProbeDiag
 end
 
 module ProbeChdir
-  def chdir(path = nil, &block)
-    probe_log("chdir(#{path.inspect}) #{probe_tid} caller=#{caller(1, 3).join(' < ')}")
+  def chdir(*args, &block)
+    probe_log("chdir(#{args.first.inspect}) #{probe_tid} caller=#{caller(1, 3).join(' < ')}")
     super
   rescue Exception => e
-    probe_log("chdir(#{path.inspect}) RAISED #{e.class}: #{e.message}")
+    probe_log("chdir(#{args.first.inspect}) RAISED #{e.class}: #{e.message}")
     raise
   end
 end
@@ -122,10 +122,10 @@ end
 Dir.singleton_class.prepend(ProbeGetwd)
 
 module ProbeAbsPath
-  def absolute_path(name, dir = nil)
+  def absolute_path(*args)
     super
   rescue Errno::ERANGE => e
-    ProbeDiag.dump("File.absolute_path(#{name.inspect}, #{dir.inspect})", e)
+    ProbeDiag.dump("File.absolute_path(#{args.map(&:inspect).join(', ')})", e)
     raise
   end
 end

@@ -1,0 +1,72 @@
+name: getcwd-probe
+
+# Scratch diagnostics for the amd64-only acceptance failure
+# `Errno::ERANGE - getcwd` (sassc-embedded embedded.rb -> isodoc css.rb)
+# seen in run 46161778399 (tag v1.18.7). Reproduces the failing compile
+# under strace and runs discriminating sub-tests (minimal getcwd probes
+# through the payload's ruby inside confinement, a C probe with/without
+# the preload shim, shim symbol surface) on BOTH matrix legs so the
+# kernel-vs-shim question is settled by evidence, not speculation.
+
+on:
+  push:
+    branches: [ scratch/getcwd-probe-amd64 ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # gh run download of the failing run's snap artifact
+
+jobs:
+  probe:
+    name: getcwd probe (${{ matrix.architecture }})
+    runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the exact snap that failed acceptance (run 46161778399)
+        id: dl
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh run download 46161778399 -R "$GITHUB_REPOSITORY" -n "metanorma-snap-${{ matrix.architecture }}" -D snap
+
+      - name: Build snap (fallback when the run artifact is unavailable)
+        if: steps.dl.outcome == 'failure'
+        id: snapcraft
+        uses: snapcore/action-build@v1
+
+      - name: Stage fallback snap
+        if: steps.dl.outcome == 'failure'
+        run: |
+          mkdir -p snap
+          cp "${{ steps.snapcraft.outputs.snap }}" snap/
+
+      - name: Install snap (strict confinement, unsigned)
+        run: |
+          sudo snap install --dangerous snap/*.snap
+          sudo snap connect metanorma:home :home
+          snap connections metanorma
+
+      - name: metanorma version (first run installs payload + runtimes)
+        timeout-minutes: 30
+        run: metanorma version 2>&1 | tee version.log
+
+      - name: Run the getcwd probe battery
+        timeout-minutes: 45
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/tests/getcwd-probe.sh" 2>&1 | tee probe.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-out-${{ matrix.architecture }}
+          path: |
+            probe-out/
+            probe.log
+            version.log
+          retention-days: 14

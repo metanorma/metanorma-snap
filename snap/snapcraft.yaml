@@ -82,6 +82,11 @@ parts:
       - git
       - fontconfig
       - fonts-dejavu-core
+      # fontist's ms_truetype formulas (Times New Roman, Cambria, ...)
+      # download self-extracting MS cabinets and extract them with
+      # cabextract; without it every font install fails inside the
+      # confined compile (metanorma-snap#70).
+      - cabextract
 
   launcher:
     plugin: nil

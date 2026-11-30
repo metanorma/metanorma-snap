@@ -1,0 +1,55 @@
+# tag-on-merge: when VERSION moves on main (a release bump PR merge — the
+# release-tag flow's or a hand roll), mint `v<version>` on the merge
+# commit. The tag push fires the main workflow's build + publish from the
+# tag, so a bump lands published with no hand step: release-tag opens the
+# PR → merge → tag → build → publish.
+#
+# Idempotent: a push that does not move VERSION is a loud no-op; a re-run
+# recomputes. Tags move forward only — if `v<version>` already exists (a
+# version whose tag was minted before its bump landed on main, e.g. the
+# v1.18.9 fan-out whose tag push survived while its branch push was
+# refused), the existing tag is left untouched, never re-pointed.
+name: tag-on-merge
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tag-on-merge
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: mint the release tag for the new version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          # A GITHUB_TOKEN-pushed tag NEVER triggers main.yml (GitHub's
+          # anti-recursion rule — pushes with the default token are
+          # invisible to workflow triggers). The org PAT, so the tag push
+          # fires the build (the packed-metanorma/feedstock pattern).
+          token: ${{ secrets.METANORMA_CI_PAT_TOKEN }}
+
+      - name: mint the tag
+        run: |
+          set -euo pipefail
+          new_v="$(cat VERSION)"
+          [ -n "$new_v" ] || { echo "::error::VERSION is empty"; exit 1; }
+          old_v="$(git show 'HEAD~1:VERSION')"
+          [ "$new_v" != "$old_v" ] || { echo "VERSION unchanged ($new_v) — nothing to tag"; exit 0; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$new_v" >/dev/null 2>&1; then
+            echo "tag v$new_v already exists — leaving it untouched (tags move forward only)"
+            exit 0
+          fi
+          git config user.name metanorma-ci
+          git config user.email metanorma-ci@users.noreply.github.com
+          git tag "v$new_v"
+          git push origin "v$new_v"
+          echo "tagged v$new_v on $(git rev-parse HEAD) — main.yml publishes from the tag"

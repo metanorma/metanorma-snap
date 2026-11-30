@@ -12,8 +12,12 @@ on:
           Next release version.
         required: true
 
+permissions:
+  contents: write
+  pull-requests: write
+
 jobs:
-  push-tag:
+  bump-pr:
     runs-on: ubuntu-latest
     if: startsWith(github.event.client_payload.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
@@ -44,12 +48,23 @@ jobs:
         fi
         echo -n ${SNAP_VERSION} > VERSION
 
+    # Land the bump by PR, never by push: main is branch-protected and the
+    # direct push is refused with GH006 (the 2026-11-30 fan-out, run
+    # 46381475425: the bump committed, the push died). The PR's merge mints
+    # the tag via tag-on-merge — the packed-metanorma/feedstock pattern. A
+    # repeat dispatch for a version whose bump PR is still open updates the
+    # same branch; a no-change dispatch is a no-op (create-pull-request
+    # exits clean on a clean tree).
     - if: steps.guard.outputs.skip != 'true'
-      name: Push commit and tag
-      run: |
-        git config --global user.name "metanorma-ci"
-        git config --global user.email "metanorma-ci@users.noreply.github.com"
-        git add VERSION
-        git commit -m "Bump version to ${SNAP_VERSION}"
-        git tag v${SNAP_VERSION}
-        git push origin HEAD:${GITHUB_REF} --tags
+      name: Open the version bump PR
+      uses: peter-evans/create-pull-request@v7
+      with:
+        token: ${{ secrets.METANORMA_CI_PAT_TOKEN }}
+        branch: release/v${{ env.SNAP_VERSION }}
+        add-paths: VERSION
+        commit-message: Bump version to ${{ env.SNAP_VERSION }}
+        title: "release: snap ${{ env.SNAP_VERSION }}"
+        body: |
+          Automated `VERSION` bump to **${{ env.SNAP_VERSION }}** (packed-metanorma release fan-out).
+
+          Merge mints the `v${{ env.SNAP_VERSION }}` tag on the merge commit via tag-on-merge, and the tag push fires the main build's publish legs. If the tag already exists it is left untouched — tags move forward only.

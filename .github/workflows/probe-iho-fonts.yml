@@ -33,6 +33,7 @@ jobs:
         timeout-minutes: 40
         run: |
           set -o pipefail
+          mkdir -p "$HOME/logs" "$HOME/pdfs"
           sudo snap install metanorma --channel=latest/stable 2>&1 | tee "$HOME/logs/01-install.log"
           snap list metanorma | tee -a "$HOME/logs/01-install.log"
           start=$(date +%s)

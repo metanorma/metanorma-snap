@@ -1,21 +1,22 @@
-name: Probe — IHO fonts in strict confinement (fallback, cache, refresh)
+name: Probe 2 — IHO fonts in strict confinement (why they miss, cache across refresh)
 
-# A throwaway probe, run on a branch and never merged. It answers, on the
-# store's own snap and with RohdeBSH's exact command
-# (iho-ohi/S-102-Product-Specification#214), three questions the release
-# acceptance does not touch (it compiles an ISO document with
-# --continue-without-fonts):
+# A throwaway probe, run on a branch and never merged (second pass; the
+# first pass is recorded in the artifacts of run 47759621046). The first
+# pass showed, on the store's snap 1.19.1 and with the reporter's command
+# (iho-ohi/S-102-Product-Specification#214):
 #
-#   A. A fresh machine whose network cannot reach GitHub release assets
-#      (where Fira Code's archive is served): does the build abort, or does it
-#      name the fonts it could not install and render on the fallbacks?
-#   B. The same, network open: the fonts install into the launcher's
-#      FONTIST_PATH ($SNAP_USER_COMMON/.fontist).
-#   C. A fresh font cache where every download works except Fira Code's —
-#      his reported state — isolated from every other font.
-#   D. After `snap refresh` to a newer revision (edge rev -> stable rev), with
-#      the network cut again: are the fonts still there, i.e. is nothing
-#      downloaded a second time?
+#   - the whole-site build dies in ten seconds on a lutaml_data block, before
+#     any font work — plugin-lutaml 0.7.99+ compares file extensions
+#     case-sensitively and the S-102 instance file is .XML;
+#   - a one-document build exits 0 with nine of the eleven IHO fonts reported
+#     "could not be installed (fontist reported the install as complete but
+#     did not provide the font)", network open.
+#
+# This pass asks fontist directly, inside the snap, why Fira Code and STIX
+# Two Math are not provided; whether a second run reports the same; which
+# fonts the PDF actually embeds; and whether the font cache survives a snap
+# refresh with nothing downloaded a second time. It also runs the failing
+# document in the docker images 1.18.9 and 1.19.1 to place the regression.
 on:
   push:
     branches: ['probe/**']
@@ -39,13 +40,13 @@ jobs:
             echo "--- snap info metanorma (the store) ---"
             snap info metanorma
           } 2>&1 | tee "$HOME/logs/00-environment.log"
+          sudo apt-get install -y poppler-utils > "$HOME/logs/00b-poppler.log" 2>&1 || true
 
       - name: Install the snap from edge (an older revision of the same 1.19.1 payload)
         run: |
           set -o pipefail
           sudo snap install metanorma --channel=latest/edge 2>&1 | tee "$HOME/logs/01-install.log"
-          snap list metanorma | tee -a "$HOME/logs/01-install.log"
-          snap connections metanorma | tee -a "$HOME/logs/01-install.log"
+          { snap list metanorma; snap connections metanorma; } 2>&1 | tee -a "$HOME/logs/01-install.log"
 
       - name: First run installs the payload (network open)
         timeout-minutes: 40
@@ -54,166 +55,134 @@ jobs:
           start=$(date +%s)
           metanorma version 2>&1 | tee "$HOME/logs/02-first-run.log"
           echo "elapsed=$(( $(date +%s) - start ))s" | tee -a "$HOME/logs/02-first-run.log"
-          ls "$HOME/snap/metanorma" | tee -a "$HOME/logs/02-first-run.log"
 
-      - name: Where the launcher keeps fonts
-        run: |
-          set +e
-          {
-            grep -n -B6 -A1 'FONTIST_PATH=' /snap/metanorma/current/bin/metanorma
-            echo "--- inside the snap ---"
-            snap run --shell metanorma -c 'echo FONTIST_PATH=$FONTIST_PATH; echo HOME=$HOME; echo SNAP_USER_COMMON=$SNAP_USER_COMMON'
-          } 2>&1 | tee "$HOME/logs/03-launcher.log"
-
-      - name: Clone the S-102 sources (the head of PR 214)
-        run: git clone --depth 1 "$S102" "$HOME/s102-a" 2>&1 | tail -2 | tee "$HOME/logs/04-clone.log"
-
-      - name: Cut the GitHub release-asset host
-        run: |
-          set +e
-          echo "127.0.0.1 release-assets.githubusercontent.com" | sudo tee -a /etc/hosts
-          asset=$(curl -sS --max-time 20 https://api.github.com/repos/tonsky/FiraCode/releases/latest | grep -m1 browser_download_url | sed -E 's/.*"(https[^"]+)".*/\1/')
-          {
-            echo "host sees: $(getent hosts release-assets.githubusercontent.com)"
-            echo "snap sees: $(snap run --shell metanorma -c 'getent hosts release-assets.githubusercontent.com' 2>&1)"
-            echo "--- the Fira Code archive is a GitHub release download ---"
-            echo "asset: $asset"
-            curl -sS -o /dev/null -I --max-time 20 "$asset" | grep -iE "^HTTP|^location" | sed -E 's#(release-assets\.githubusercontent\.com)/[^ ]*#\1/…#'
-            echo "--- following it now ---"
-            curl -sS -o /dev/null -L --max-time 20 "$asset" 2>&1 | tail -1
-            echo "curl exit: $?"
-          } 2>&1 | tee "$HOME/logs/05-block.log"
-
-      - name: Run A — his command, fresh font cache, release assets unreachable (whole site)
-        timeout-minutes: 100
-        working-directory: /home/runner/s102-a
-        run: |
-          start=$(date +%s)
-          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/10-run-a.log"
-          rc=${PIPESTATUS[0]}
-          set +e
-          echo "RUN_A_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (whole site, fresh cache, release assets blocked)" | tee -a "$HOME/summary.txt"
-          {
-            echo "--- fontist lines ---"; grep -n "\[fontist\]" "$HOME/logs/10-run-a.log"
-            echo "--- last lines ---"; tail -8 "$HOME/logs/10-run-a.log"
-            echo "--- outputs ---"; find . -path ./.git -prune -o \( -name "*.pdf" -o -name "*.doc" \) -print | head -20
-            echo "--- font cache ---"; du -sh "$COMMON/.fontist"; ls "$COMMON/.fontist/fonts"
-          } 2>&1 | tee "$HOME/logs/11-run-a-after.log"
-          i=0
-          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/A-$i.pdf"; done < <(find . -path ./.git -prune -o -name "*.pdf" -print 2>/dev/null | head -z -n 3)
-
-      - name: Restore the network; prepare a one-document site (as he did on 29 November)
+      - name: Clone the sources — the whole site, and a one-document site
         run: |
           set -o pipefail
-          sudo sed -i '/release-assets.githubusercontent.com/d' /etc/hosts
-          getent hosts release-assets.githubusercontent.com || true
-          git clone --depth 1 "$S102" "$HOME/s158-b" 2>&1 | tail -1
-          sed -i '/sources\/3.0.0\/document.adoc/d; /sources\/2.2.0\/document.adoc/d; /sources_S158\/0.2.0\/document.adoc/d' "$HOME/s158-b/metanorma.yml"
-          grep -n -A5 "source:" "$HOME/s158-b/metanorma.yml" | tee "$HOME/logs/19-one-document-site.log"
+          git clone --depth 1 "$S102" "$HOME/s102-full" 2>&1 | tail -1
+          git clone --depth 1 "$S102" "$HOME/s158-1" 2>&1 | tail -1
+          git clone --depth 1 "$S102" "$HOME/s158-2" 2>&1 | tail -1
+          git clone --depth 1 "$S102" "$HOME/s158-3" 2>&1 | tail -1
+          for d in s158-1 s158-2 s158-3; do
+            sed -i '/sources\/3.0.0\/document.adoc/d; /sources\/2.2.0\/document.adoc/d; /sources_S158\/0.2.0\/document.adoc/d' "$HOME/$d/metanorma.yml"
+          done
+          grep -n -A3 "source:" "$HOME/s158-1/metanorma.yml" | tee "$HOME/logs/04-clones.log"
 
-      - name: Run B — network open, the fonts install
+      - name: Run W — his command on the whole site, network open (is the lutaml failure independent of the network?)
         timeout-minutes: 60
-        working-directory: /home/runner/s158-b
+        working-directory: /home/runner/s102-full
         run: |
           start=$(date +%s)
-          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/20-run-b.log"
+          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/10-run-w.log"
           rc=${PIPESTATUS[0]}
           set +e
-          echo "RUN_B_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, network open)" | tee -a "$HOME/summary.txt"
-          {
-            echo "--- fontist lines ---"; grep -n "\[fontist\]" "$HOME/logs/20-run-b.log"
-            echo "--- last lines ---"; tail -4 "$HOME/logs/20-run-b.log"
-            echo "--- font cache ---"; du -sh "$COMMON/.fontist"; ls -la "$COMMON/.fontist"; ls "$COMMON/.fontist/fonts"
-            echo "--- revision dirs ---"; ls -la "$HOME/snap/metanorma"
-          } 2>&1 | tee "$HOME/logs/21-run-b-after.log"
-          i=0
-          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/B-$i.pdf"; done < <(find "$HOME/s158-b/_site" -name "*.pdf" -print 2>/dev/null | head -z -n 2)
+          echo "RUN_W_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (whole site, network open)" | tee -a "$HOME/summary.txt"
+          { echo "--- lutaml / FAILED lines ---"; grep -n -E "Lutaml|FAILED|fontist" "$HOME/logs/10-run-w.log" | cut -c1-260; } 2>&1 | tee "$HOME/logs/11-run-w-after.log"
 
-      - name: Prepare a fresh isolated font cache whose Fira Code formulas point at a dead host
-        run: |
-          set -o pipefail
-          C="$HOME/fontist-c"
-          mkdir -p "$C"
-          cp -R "$COMMON/.fontist/formulas" "$C/formulas"
-          {
-            set +e
-            echo "--- Fira Code formulas as shipped ---"
-            grep -rn -E "url|github|gstatic" "$C/formulas" --include=fira_code.yml | grep -v ":\s*#" | head -12
-            find "$C/formulas" -name "fira_code.yml" -exec sed -i \
-              -e 's#https://github.com/#https://fira-download.invalid/#g' \
-              -e 's#https://raw.githubusercontent.com/#https://fira-download.invalid/#g' \
-              -e 's#https://fonts.gstatic.com/#https://fira-download.invalid/#g' {} +
-            echo "--- Fira Code formulas now (host swapped, path kept) ---"
-            grep -rn -E "url|github|gstatic|invalid" "$C/formulas" --include=fira_code.yml | grep -v ":\s*#" | head -12
-          } 2>&1 | tee "$HOME/logs/29-fresh-cache.log"
-          git clone --depth 1 "$S102" "$HOME/s158-c" 2>&1 | tail -1
-          sed -i '/sources\/3.0.0\/document.adoc/d; /sources\/2.2.0\/document.adoc/d; /sources_S158\/0.2.0\/document.adoc/d' "$HOME/s158-c/metanorma.yml"
-
-      - name: Run C — fresh cache, every download reachable except Fira Code's (his report)
+      - name: Run 1 — his command, one document, network open, fresh font cache
         timeout-minutes: 60
-        working-directory: /home/runner/s158-c
-        env:
-          FONTIST_PATH: /home/runner/fontist-c
+        working-directory: /home/runner/s158-1
         run: |
           start=$(date +%s)
-          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/30-run-c.log"
+          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/20-run-1.log"
           rc=${PIPESTATUS[0]}
           set +e
-          echo "RUN_C_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, fresh cache, only Fira Code's download dead)" | tee -a "$HOME/summary.txt"
+          echo "RUN_1_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, network open, fresh cache)" | tee -a "$HOME/summary.txt"
           {
-            echo "--- fontist lines ---"; grep -n "\[fontist\]" "$HOME/logs/30-run-c.log"
-            echo "--- last lines ---"; tail -4 "$HOME/logs/30-run-c.log"
-            echo "--- isolated cache ---"; du -sh "$HOME/fontist-c"; ls "$HOME/fontist-c/fonts"
-          } 2>&1 | tee "$HOME/logs/31-run-c-after.log"
+            echo "--- fontist lines ---"; grep -n "\[fontist\]" "$HOME/logs/20-run-1.log" | cut -c1-200
+            echo "--- produced files ---"; find . -path ./.git -prune -o -type f \( -name "*.pdf" -o -name "*.doc" -o -name "*.html" -o -name "*.xml" \) -newer metanorma.yml -print | grep -v "^./sources\|^./FC\|^./PC" | head -12
+          } 2>&1 | tee "$HOME/logs/21-run-1-after.log"
           i=0
-          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/C-$i.pdf"; done < <(find "$HOME/s158-c/_site" -name "*.pdf" -print 2>/dev/null | head -z -n 2)
+          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/run1-$i.pdf"; pdffonts "$f" 2>&1 | head -40 | tee "$HOME/logs/22-run-1-pdffonts-$i.log"; done < <(find . -path ./.git -prune -o -name "*.pdf" -print 2>/dev/null | head -z -n 2)
+
+      - name: Ask fontist directly, inside the snap
+        timeout-minutes: 20
+        run: |
+          set +e
+          {
+            echo "--- entrypoints in the image ---"
+            snap run --shell metanorma -c 'ls /bin'
+            echo "--- fontist, as the snap runs it ---"
+            snap run --shell metanorma -c 'export FONTIST_PATH=$SNAP_USER_COMMON/.fontist; echo "FONTIST_PATH=$FONTIST_PATH"; command -v fontist; timeout 60 fontist --version; echo "--- status ---"; timeout 120 fontist status < /dev/null; echo "rc=$?"; echo "--- install Fira Code ---"; timeout 300 fontist install "Fira Code" < /dev/null; echo "rc=$?"; echo "--- install STIX Two Math ---"; timeout 300 fontist install "STIX Two Math" < /dev/null; echo "rc=$?"; echo "--- list Fira Code ---"; timeout 120 fontist list "Fira Code" < /dev/null; echo "rc=$?"; echo "--- status again ---"; timeout 120 fontist status < /dev/null; echo "rc=$?"'
+          } 2>&1 | tee "$HOME/logs/30-fontist-direct.log"
+          {
+            echo "--- the font cache ---"
+            find "$COMMON/.fontist/fonts" -maxdepth 2 | sort | head -60
+            echo "--- file types under fonts ---"
+            find "$COMMON/.fontist/fonts" -type f | sed -E 's/.*\.([A-Za-z0-9]+)$/\1/' | sort | uniq -c
+            echo "--- downloads ---"; ls -la "$COMMON/.fontist/downloads" | head -20
+            echo "--- index head ---"; head -30 "$COMMON/.fontist/fontist_index.default_family.yml"
+            echo "--- versions ---"; find "$COMMON/.fontist/versions" -maxdepth 3 | head -20
+          } 2>&1 | tee "$HOME/logs/31-font-cache.log"
+
+      - name: Run 2 — his command again, one document, network open (what does a second run report?)
+        timeout-minutes: 60
+        working-directory: /home/runner/s158-2
+        run: |
+          start=$(date +%s)
+          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/40-run-2.log"
+          rc=${PIPESTATUS[0]}
+          set +e
+          echo "RUN_2_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, network open, after fontist was asked directly)" | tee -a "$HOME/summary.txt"
+          { echo "--- fontist lines ---"; grep -n "\[fontist\]" "$HOME/logs/40-run-2.log" | cut -c1-200; echo "(end)"; } 2>&1 | tee "$HOME/logs/41-run-2-after.log"
+          i=0
+          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/run2-$i.pdf"; pdffonts "$f" 2>&1 | head -40 | tee "$HOME/logs/42-run-2-pdffonts-$i.log"; done < <(find . -path ./.git -prune -o -name "*.pdf" -print 2>/dev/null | head -z -n 2)
+
+      - name: The failing document in docker 1.18.9 and 1.19.1 (places the lutaml regression)
+        timeout-minutes: 60
+        run: |
+          set +e
+          for v in 1.18.9 1.19.1; do
+            echo "===== metanorma/metanorma:$v =====" | tee -a "$HOME/logs/50-docker.log"
+            docker pull -q "metanorma/metanorma:$v" 2>&1 | tail -1 | tee -a "$HOME/logs/50-docker.log"
+            docker run --rm -v "$HOME/s102-full:/work" -w /work "metanorma/metanorma:$v" sh -c 'gem list metanorma-plugin-lutaml fontist 2>/dev/null | grep -E "^(metanorma-plugin-lutaml|fontist) "; metanorma compile -t iho -x xml --agree-to-terms --no-install-fonts --continue-without-fonts sources/3.0.0/document.adoc > /tmp/out 2>&1; rc=$?; grep -n -E "Lutaml|FAILED|XSD definitions|Writing|Compiling|font" /tmp/out | cut -c1-240; echo "exit=$rc"' 2>&1 | tee -a "$HOME/logs/50-docker.log"
+          done
 
       - name: Refresh edge to stable (a newer revision), then cut release assets again
         timeout-minutes: 40
         run: |
           set -o pipefail
-          find "$COMMON/.fontist" -type f | sort > "$HOME/logs/40-fonts-before.txt"
-          du -sb "$COMMON/.fontist" | tee -a "$HOME/logs/40-fonts-before.txt"
+          find "$COMMON/.fontist" -type f -printf '%s %p\n' | sort > "$HOME/logs/60-fonts-before.txt"
+          du -sb "$COMMON/.fontist" | tee -a "$HOME/logs/60-fonts-before.txt"
           {
             echo "--- before ---"; snap list metanorma; ls "$HOME/snap/metanorma"
             sudo snap refresh metanorma --channel=latest/stable
             echo "--- after ---"; snap list metanorma; ls -la "$HOME/snap/metanorma"; readlink -f "$HOME/snap/metanorma/current"
-          } 2>&1 | tee "$HOME/logs/41-refresh.log"
+          } 2>&1 | tee "$HOME/logs/61-refresh.log"
           echo "127.0.0.1 release-assets.githubusercontent.com" | sudo tee -a /etc/hosts
-          git clone --depth 1 "$S102" "$HOME/s158-d" 2>&1 | tail -1
-          sed -i '/sources\/3.0.0\/document.adoc/d; /sources\/2.2.0\/document.adoc/d; /sources_S158\/0.2.0\/document.adoc/d' "$HOME/s158-d/metanorma.yml"
+          echo "snap sees: $(snap run --shell metanorma -c 'getent hosts release-assets.githubusercontent.com' 2>&1)" | tee -a "$HOME/logs/61-refresh.log"
 
-      - name: Run D — after the refresh, release assets unreachable again, nothing is downloaded a second time
+      - name: Run 3 — after the refresh, release assets unreachable, nothing is downloaded a second time
         timeout-minutes: 60
-        working-directory: /home/runner/s158-d
+        working-directory: /home/runner/s158-3
         run: |
           start=$(date +%s)
-          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/42-run-d.log"
+          metanorma site generate --agree-to-terms --install-fonts 2>&1 | tee "$HOME/logs/62-run-3.log"
           rc=${PIPESTATUS[0]}
           set +e
-          echo "RUN_D_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, after refresh edge->stable, release assets blocked)" | tee -a "$HOME/summary.txt"
-          find "$COMMON/.fontist" -type f | sort > "$HOME/logs/43-fonts-after.txt"
-          du -sb "$COMMON/.fontist" | tee -a "$HOME/logs/43-fonts-after.txt"
+          echo "RUN_3_EXIT=$rc elapsed=$(( $(date +%s) - start ))s (one document, after refresh edge->stable, release assets blocked)" | tee -a "$HOME/summary.txt"
+          find "$COMMON/.fontist" -type f -printf '%s %p\n' | sort > "$HOME/logs/63-fonts-after.txt"
+          du -sb "$COMMON/.fontist" | tee -a "$HOME/logs/63-fonts-after.txt"
           {
-            echo "--- fontist lines (none means every font was found in the cache) ---"; grep -n "\[fontist\]" "$HOME/logs/42-run-d.log"; echo "(end of fontist lines)"
-            echo "--- last lines ---"; tail -4 "$HOME/logs/42-run-d.log"
-            echo "--- font cache, before vs after the refresh and the run ---"
-            diff "$HOME/logs/40-fonts-before.txt" "$HOME/logs/43-fonts-after.txt" && echo "IDENTICAL file list and size"
-          } 2>&1 | tee "$HOME/logs/44-run-d-after.log"
+            echo "--- fontist lines (none means every font was found in the cache) ---"; grep -n "\[fontist\]" "$HOME/logs/62-run-3.log" | cut -c1-200; echo "(end)"
+            echo "--- last lines ---"; tail -3 "$HOME/logs/62-run-3.log"
+            echo "--- font cache before vs after the refresh and the run ---"
+            diff "$HOME/logs/60-fonts-before.txt" "$HOME/logs/63-fonts-after.txt" && echo "IDENTICAL file list and sizes"
+          } 2>&1 | tee "$HOME/logs/64-run-3-after.log"
           i=0
-          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/D-$i.pdf"; done < <(find "$HOME/s158-d/_site" -name "*.pdf" -print 2>/dev/null | head -z -n 2)
+          while IFS= read -r -d '' f; do i=$((i+1)); cp "$f" "$HOME/pdfs/run3-$i.pdf"; pdffonts "$f" 2>&1 | head -40 | tee "$HOME/logs/65-run-3-pdffonts-$i.log"; done < <(find . -path ./.git -prune -o -name "*.pdf" -print 2>/dev/null | head -z -n 2)
 
       - name: Summary
         if: always()
         run: |
           set +e
-          { echo "=== SUMMARY ==="; cat "$HOME/summary.txt" 2>/dev/null; echo; for f in "$HOME"/logs/*-after.log "$HOME/logs/41-refresh.log"; do echo "##### $f"; cat "$f"; done; } | tee "$HOME/logs/99-summary.log"
+          { echo "=== SUMMARY ==="; cat "$HOME/summary.txt" 2>/dev/null; echo; for f in "$HOME"/logs/*-after.log "$HOME"/logs/*pdffonts*.log "$HOME/logs/30-fontist-direct.log" "$HOME/logs/31-font-cache.log" "$HOME/logs/50-docker.log" "$HOME/logs/61-refresh.log"; do echo "##### $f"; cat "$f"; done; } | tee "$HOME/logs/99-summary.log"
 
       - name: Upload the evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iho-font-probe
+          name: iho-font-probe-2
           path: |
             /home/runner/logs
             /home/runner/summary.txt
